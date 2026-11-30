@@ -1,5 +1,8 @@
+import PQueue from 'p-queue';
+import { workerThreads } from './embedding-batching.js';
+
 /**
- * Local Embeddings using Transformers.js (BGE-large)
+ * Local embeddings using Transformers.js.
  * Fast, free, and high-quality embeddings without API calls
  */
 
@@ -19,6 +22,9 @@ async function ensureTransformersLoaded() {
         // Configure transformers.js
         env.allowLocalModels = false; // Use CDN models for easier deployment
         env.useBrowserCache = false; // Use disk cache in Node.js
+        // A container with a two-core quota on a four-core host reports four
+        // cores; trusting that oversubscribes the quota and slows wall time.
+        env.backends.onnx.wasm.numThreads = workerThreads(process.env.EMBEDDING_THREADS);
       } catch {
         console.warn('[LocalEmbeddings] @xenova/transformers not installed, local embeddings disabled');
         console.warn('[LocalEmbeddings] Install with: npm install @xenova/transformers');
@@ -28,34 +34,38 @@ async function ensureTransformersLoaded() {
   await transformersLoadPromise;
 }
 
-let embedder: any = null;
+let embedder: Promise<any> | undefined;
+const localInference = new PQueue({ concurrency: 1 });
 let crossEncoder: any = null;
 
+/** One multilingual model is the default: it embeds every language into the same space. */
+export const LOCAL_EMBEDDING_MODEL = process.env.EMBEDDING_MODEL || 'Xenova/multilingual-e5-large';
+
 /**
- * Initialize BGE-large embedding model
- * Model: BAAI/bge-large-en-v1.5
- * Dimensions: 1024
- * MTEB Score: 63.98 (beats OpenAI text-embedding-3-small!)
+ * The API process never loads the model: inference blocks the thread that runs
+ * it, so it lives in the embedding process and the API sends work there. Only
+ * that child sets this flag.
  */
-async function initEmbedder() {
+const IN_EMBEDDING_WORKER = process.env.RETAINDB_EMBEDDING_WORKER === '1';
+
+function initEmbedder() {
+  return embedder ??= loadEmbedder().catch(error => {
+    embedder = undefined;
+    throw error;
+  });
+}
+
+async function loadEmbedder() {
   await ensureTransformersLoaded();
   if (!pipeline) {
     throw new Error('@xenova/transformers not installed. Run: npm install @xenova/transformers');
   }
 
-  if (!embedder) {
-    console.log('[LocalEmbeddings] Loading BGE-large model (first time may take 1-2 min)...');
-    const startTime = Date.now();
-
-    embedder = await pipeline(
-      'feature-extraction',
-      'Xenova/bge-large-en-v1.5',
-      { quantized: true } // Use quantized version for faster inference
-    );
-
-    console.log(`[LocalEmbeddings] Model loaded in ${Date.now() - startTime}ms`);
-  }
-  return embedder;
+  console.log(`[LocalEmbeddings] Loading ${LOCAL_EMBEDDING_MODEL} (first time may take 1-2 min)...`);
+  const startTime = Date.now();
+  const model = await pipeline('feature-extraction', LOCAL_EMBEDDING_MODEL, { quantized: true });
+  console.log(`[LocalEmbeddings] Model loaded in ${Date.now() - startTime}ms`);
+  return model;
 }
 
 /**
@@ -92,25 +102,46 @@ async function initCrossEncoder() {
 }
 
 /**
- * Generate embeddings for multiple texts
+ * Inject a model so a test can count inferences without loading one. Only the
+ * embedding process loads models, and only tests replace it.
  */
-export async function embedLocal(texts: string[]): Promise<number[][]> {
-  const model = await initEmbedder();
+export function setLocalModelForTests(model: unknown): void {
+  embedder = Promise.resolve(model);
+}
 
-  // Batch process for efficiency
-  const results = await Promise.all(
-    texts.map(async (text) => {
-      const output = await model(text, {
-        pooling: 'mean',
-        normalize: true,
-      });
+/** Inject a reranker for the same reason. */
+export function setCrossEncoderForTests(model: unknown): void {
+  crossEncoder = model;
+}
 
-      // Convert to array
-      return Array.from(output.data) as number[];
-    })
-  );
-
+/**
+ * Generate embeddings for multiple texts.
+ *
+ * One text per inference, deliberately. A batch pads every row to the longest
+ * member and the mean pooling that follows is not invariant to that padding:
+ * the same sentence measured 0.011 (cosine 0.994) away from its own solo vector
+ * when it shared a call with two others. A corpus must never mix vectors that
+ * depend on which neighbours happened to be present, so this stays exact.
+ */
+export async function embedLocal(texts: string[], signal?: AbortSignal): Promise<number[][]> {
+  if (!IN_EMBEDDING_WORKER) {
+    const { requestEmbeddings } = await import('./embedding-process.js');
+    return requestEmbeddings(texts, { signal });
+  }
+  const results: number[][] = [];
+  for (const text of texts) {
+    results.push(await localInference.add(() => embedText(text, signal), { throwOnTimeout: true }));
+  }
   return results;
+}
+
+async function embedText(text: string, signal?: AbortSignal): Promise<number[]> {
+  signal?.throwIfAborted();
+  const model = await initEmbedder();
+  signal?.throwIfAborted();
+  const output = await model(text, { pooling: 'mean', normalize: true });
+  signal?.throwIfAborted();
+  return Array.from(output.data as Float32Array) as number[];
 }
 
 /**
@@ -124,23 +155,30 @@ export async function embedSingleLocal(text: string): Promise<number[]> {
 /**
  * Cross-encoder re-ranking
  * Returns scores for each (query, passage) pair
+ *
+ * One pair per call, in order. Batching pairs pads them to a common length and
+ * the score comes from the same attention stack that already proved padding-
+ * sensitive for mean pooling; a score that moves with its neighbours would
+ * reorder results depending on what else was retrieved. Sequential calls also
+ * keep the arena from holding every pair at once.
  */
 export async function crossEncoderScore(
   query: string,
   passages: string[]
 ): Promise<number[]> {
+  if (!IN_EMBEDDING_WORKER) {
+    const { scoreInProcess } = await import('./embedding-process.js');
+    return scoreInProcess(query, passages);
+  }
   const model = await initCrossEncoder();
-
-  // BGE reranker expects (text, text_pair) — do not concatenate with [SEP]
-  const results = await Promise.all(
-    passages.map(async (passage) => {
-      const output = await model(query, { text_pair: passage });
-      // output[0].score is already the sigmoid-normalised relevance score
-      return (output[0]?.score ?? 0) as number;
-    })
-  );
-
-  return results;
+  const scores: number[] = [];
+  for (const passage of passages) {
+    // BGE reranker expects (text, text_pair) — do not concatenate with [SEP]
+    const output = await model(query, { text_pair: passage });
+    // output[0].score is already the sigmoid-normalised relevance score
+    scores.push((output[0]?.score ?? 0) as number);
+  }
+  return scores;
 }
 
 /**

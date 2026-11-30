@@ -7,6 +7,7 @@ import {
   purgeExpiredDeletedSources,
 } from "./source-versions.js";
 import { runSessionLifecycle } from "./memory/session-lifecycle.js";
+import { pruneClaims } from "./knowledge/claims.js";
 
 // ─── Cron Parser ────────────────────────────────────────────
 // Lightweight cron matching — supports: minute hour dayOfMonth month dayOfWeek
@@ -205,12 +206,16 @@ async function runOperationalMaintenance() {
   maintenanceRunning = true;
   lastMaintenanceAt = now;
   try {
-    const [staleVersions, purgedSources, prunedVersions, alertReport] = await Promise.all([
+    const [staleVersions, purgedSources, prunedVersions, alertReport, claimPrune] = await Promise.all([
       markStaleSourceVersionsFailed(),
       purgeExpiredDeletedSources(),
       pruneSupersededSourceVersions(),
       evaluateOperationalAlerts(),
+      pruneClaims(),
     ]);
+    if (claimPrune.orphans + claimPrune.stale > 0) {
+      console.log(`[scheduler] Pruned ${claimPrune.orphans} orphaned and ${claimPrune.stale} stale claims`);
+    }
 
     if (OPS_ALERT_ORG_ID) {
       for (const alert of alertReport.alerts) {

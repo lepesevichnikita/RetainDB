@@ -1,0 +1,4 @@
+# Normalize every text file to LF in the repository and on checkout.
+# The api routes file arrived with CRLF, which turned every edit into a whole-file
+# rewrite; this makes the one normalization explicit instead of accidental.
+* text=auto eol=lf

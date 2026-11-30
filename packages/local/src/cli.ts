@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { serve } from "@hono/node-server";
 import { Hono } from "hono";
+import { embedLocal } from "@retaindb/embedding-core";
 import { randomUUID, createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -103,7 +104,6 @@ const BENCHMARK_DIR = join(RETAINDB_HOME, "benchmarks");
 const EMBEDDING_PROVIDER = process.env.RETAINDB_EMBEDDING_PROVIDER || "hash";
 const SKIP_DIRS = new Set([".git", "node_modules", "dist", "build", ".next", "coverage", ".turbo", ".cache", ".vercel", ".wrangler"]);
 const CODE_EXTENSIONS = new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".rs", ".go", ".java", ".cs", ".rb", ".php", ".md", ".mdx", ".json", ".toml", ".yaml", ".yml", ".css", ".scss", ".html", ".sql"]);
-let transformerPipeline: Promise<any> | null = null;
 
 function now() {
   return new Date().toISOString();
@@ -405,18 +405,10 @@ function hashEmbedding(text: string, dims = 96) {
   return vector.map((value) => Number((value / norm).toFixed(6)));
 }
 
+/** The CLI owns neither the loader nor the model: `@retaindb/embedding-core` is their single owner. */
 async function transformerEmbedding(text: string) {
-  if (!transformerPipeline) {
-    transformerPipeline = (async () => {
-      const dynamicImport = new Function("specifier", "return import(specifier)") as (specifier: string) => Promise<any>;
-      const transformers = await dynamicImport("@xenova/transformers");
-      return transformers.pipeline("feature-extraction", process.env.RETAINDB_EMBEDDING_MODEL || "Xenova/all-MiniLM-L6-v2");
-    })();
-  }
-  const extractor = await transformerPipeline;
-  const output = await extractor(text.slice(0, 8000), { pooling: "mean", normalize: true });
-  const raw = Array.from(output.data || output.tolist?.()?.[0] || []) as number[];
-  return raw.map((value) => Number(value.toFixed(6)));
+  const [vector] = await embedLocal([text.slice(0, 8000)], { model: process.env.RETAINDB_EMBEDDING_MODEL });
+  return vector.map((value) => Number(value.toFixed(6)));
 }
 
 async function embedText(text: string) {
@@ -2522,10 +2514,11 @@ function installUserConfigs(target = "all") {
 }
 
 async function runHook() {
-  const baseUrl = process.env.RETAINDB_BASE_URL || `http://localhost:${DEFAULT_PORT}`;
+  const { API_KEY, HOOK_EMBEDDING_MODE, HOOK_MACHINE, resolveHookBaseUrl, resolveHookProject } = await import("../plugin/scripts/_config.mjs");
+  const baseUrl = resolveHookBaseUrl(`http://localhost:${DEFAULT_PORT}`);
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (API_KEY) headers.Authorization = `Bearer ${API_KEY}`;
   const kind = arg("kind") || "tool_result";
-  const agentId = arg("agent") || process.env.RETAINDB_AGENT_ID || "agent";
-  const sessionId = arg("session") || process.env.RETAINDB_SESSION_ID || `session-${new Date().toISOString().slice(0, 10)}`;
   const summaryArg = arg("summary");
   let stdin = "";
   if (!process.stdin.isTTY) {
@@ -2533,17 +2526,25 @@ async function runHook() {
   }
   let data: any = {};
   try {
-    data = stdin.trim() ? JSON.parse(stdin) : {};
+    data = (stdin.trim() ? JSON.parse(stdin) : {}) ?? {};
   } catch {
     data = { raw: stdin.slice(0, 12000) };
   }
-  const project = process.env.RETAINDB_PROJECT || data.project || data.cwd || DEFAULT_PROJECT;
+  const project = resolveHookProject(data);
+  const agentId = arg("agent") || process.env.RETAINDB_AGENT_ID || hookIdentity(data.agent_id, data.agentId) || "agent";
+  const sessionId = arg("session") || process.env.RETAINDB_SESSION_ID || hookIdentity(data.session_id, data.sessionId)
+    || `session-${new Date().toISOString().slice(0, 10)}`;
+  if (HOOK_EMBEDDING_MODE === "invalid") return;
+  if (HOOK_EMBEDDING_MODE === "workstation") {
+    const { captureOnWorkstation } = await import("../plugin/scripts/_capture.mjs");
+    return captureOnWorkstation({ baseUrl, project, sessionId, agentId, kind, data, summary: summaryArg });
+  }
   const autoContext = process.env.RETAINDB_AUTO_CONTEXT !== "false" && ["prompt", "pre_tool_use", "pre_compact"].includes(kind);
   if (autoContext) {
     try {
       const res = await fetch(`${baseUrl}/v1/context/pack`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({
           project,
           query: summaryArg || data.prompt || data.message || data.tool_input || data.tool_name || kind,
@@ -2555,7 +2556,7 @@ async function runHook() {
       });
       if (res.ok) {
         const body = await res.json();
-        const text = body.delta_context || body.context;
+        const text = body.delta_context ?? body.context;
         if (text) process.stdout.write(`\nRetainDB compact context:\n${text}\n`);
       }
     } catch {}
@@ -2566,7 +2567,7 @@ async function runHook() {
       if (raw.length > 1200) {
         const res = await fetch(`${baseUrl}/v1/context/compress-output`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers,
           body: JSON.stringify({ output: raw, token_budget: Number(process.env.RETAINDB_TOKEN_BUDGET || 1200) }),
         });
         if (res.ok) {
@@ -2582,14 +2583,19 @@ async function runHook() {
   const summary = summaryArg || stdin.slice(0, 4000).trim() || `${agentId} ${kind}`;
   await fetch(`${baseUrl}/v1/agent-events`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify({
       project,
       session_id: sessionId,
       agent_id: agentId,
+      machine: HOOK_MACHINE,
       event: { kind, summary, details: JSON.stringify(data).slice(0, 12000), timestamp: now() },
     }),
   }).catch(() => {});
+}
+
+function hookIdentity(...values: unknown[]) {
+  return values.find((value): value is string => typeof value === "string" && value.trim().length > 0)?.trim();
 }
 
 async function runDemo() {

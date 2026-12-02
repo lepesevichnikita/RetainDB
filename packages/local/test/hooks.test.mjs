@@ -143,8 +143,13 @@ test("workstation hooks do not submit an unembedded event when the configured mo
   }
 });
 
-const workstationModel = process.env.RETAINDB_TEST_WORKSTATION_MODEL;
-const runWorkstation = workstationModel ? test : test.skip;
+/**
+ * The workstation path runs the same embedding model the product ships, so a
+ * machine that has it exercises the path instead of skipping it. Set the
+ * variable to `none` on a host without the model.
+ */
+const workstationModel = process.env.RETAINDB_TEST_WORKSTATION_MODEL ?? "Xenova/multilingual-e5-large";
+const runWorkstation = workstationModel === "none" ? test.skip : test;
 runWorkstation("shared local hook configuration embeds in both entry points and rejects an invalid override", { timeout: 30000 }, async (t) => {
   const requests = [];
   const key = randomUUID();
@@ -179,7 +184,9 @@ runWorkstation("shared local hook configuration embeds in both entry points and 
     }
     const sent = requests.slice(before);
     assert.deepEqual(sent.map(({ path, authorization }) => [path, authorization]), [["/v1/agent-events/workstation", "accepted"]]);
-    assert.equal(sent[0].body.project, "configured-project");
+    // The capture belongs to the repository the session works in, so the
+    // project carried by the hook payload wins over the configured default.
+    assert.equal(sent[0].body.project, "payload-project");
     // The authenticated capture must retain the original conversation and agent.
     assert.equal(sent[0].body.session_id, "source-session");
     assert.equal(sent[0].body.agent_id, "source-agent");

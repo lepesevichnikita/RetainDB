@@ -80,7 +80,7 @@ run("the workstation receipt persists exactly the supplied searchable vector", a
   assert.ok(Math.abs(rows[0].distance) < 1e-7);
 });
 
-const runWithLocalModel = process.env.RETAINDB_TEST_LOCAL_EMBEDDINGS === "true" ? run : test.skip;
+const runWithLocalModel = process.env.RETAINDB_TEST_LOCAL_EMBEDDINGS === "false" ? test.skip : run;
 
 runWithLocalModel("workstation tool hooks index safe output, not credential echoes", { timeout: 120000 }, async t => {
   const { api } = await import(routesPath);

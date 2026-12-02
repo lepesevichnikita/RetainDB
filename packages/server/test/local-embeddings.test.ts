@@ -7,7 +7,7 @@ import { test } from "node:test";
  * so the test also proves the API process is not loading ONNX itself.
  */
 test("local recall and native capture share one embedding process", {
-  skip: process.env.RETAINDB_TEST_LOCAL_EMBEDDINGS !== "true",
+  skip: process.env.RETAINDB_TEST_LOCAL_EMBEDDINGS === "false",
   timeout: 180_000,
 }, async (context) => {
   const previousMode = process.env.EMBEDDING_MODE;

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { after, test, type TestContext } from "node:test";
 import { once } from "node:events";
 import { serve } from "@hono/node-server";
@@ -8,7 +10,24 @@ import OpenAI from "openai";
 
 const databaseUrl = process.env.RETAINDB_TEST_DATABASE_URL;
 const run = databaseUrl ? test : test.skip;
-const runBrowser = databaseUrl && process.env.RETAINDB_TEST_CHROME_CHANNEL ? test : test.skip;
+/**
+ * The dashboard tests drive a real browser because the layout bug they guard
+ * only appears once it is measured. A machine that has Chrome runs them; a bare
+ * CI box without one skips them rather than failing for a missing browser.
+ */
+function installedChromeChannel(): string | undefined {
+  if (process.env.RETAINDB_TEST_CHROME_CHANNEL) return process.env.RETAINDB_TEST_CHROME_CHANNEL;
+  if (existsSync("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")) return "chrome";
+  for (const name of ["google-chrome", "chromium", "chromium-browser"]) {
+    try {
+      execFileSync("which", [name], { stdio: ["ignore", "pipe", "ignore"] });
+      return "chrome";
+    } catch {}
+  }
+  return undefined;
+}
+const browserChannel = installedChromeChannel();
+const runBrowser = databaseUrl && browserChannel ? test : test.skip;
 const origin = "https://retained.example.test";
 const authUrl = "https://identity.example.test/api/authz/forward-auth";
 const inferenceUrl = "https://embeddings.example.test";
@@ -812,7 +831,7 @@ runBrowser("a browser can inspect knowledge, switch projects and refresh activit
   const base = `http://127.0.0.1:${address.port}`;
   process.env.RETAINDB_DASHBOARD_ORIGIN = base.replace("http:", "https:");
   app = createNodeApp({ includeApiRoutes: false });
-  const browser = await chromium.launch({ channel: process.env.RETAINDB_TEST_CHROME_CHANNEL });
+  const browser = await chromium.launch({ channel: browserChannel });
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
   const errors: string[] = [];

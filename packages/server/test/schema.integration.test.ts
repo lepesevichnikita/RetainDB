@@ -89,7 +89,7 @@ run("keeps project references enforced without cloud organization records", asyn
 });
 
 run("persists source versions, chunks and retrieval vectors through document ingestion", {
-  skip: process.env.RETAINDB_TEST_LOCAL_EMBEDDINGS !== "true",
+  skip: process.env.RETAINDB_TEST_LOCAL_EMBEDDINGS === "false",
   timeout: 180_000,
 }, async () => {
   const { ensureProject } = await import("../src/api/helpers.js");
@@ -167,7 +167,7 @@ run("accepts and completes asynchronous ingestion for the default organization",
 });
 
 run("keeps bulk document embeddings local without credentials", {
-  skip: process.env.RETAINDB_TEST_LOCAL_EMBEDDINGS !== "true",
+  skip: process.env.RETAINDB_TEST_LOCAL_EMBEDDINGS === "false",
   timeout: 180_000,
 }, async () => {
   const { ensureProject } = await import("../src/api/helpers.js");
@@ -226,7 +226,7 @@ run("loads the self-hosted API without an OpenAI credential", async () => {
 });
 
 run("text learns persist Unicode across fixed chunk boundaries without changing source content", {
-  skip: process.env.RETAINDB_TEST_LOCAL_EMBEDDINGS !== "true",
+  skip: process.env.RETAINDB_TEST_LOCAL_EMBEDDINGS === "false",
   timeout: 180_000,
 }, async () => {
   const { ensureProject } = await import("../src/api/helpers.js");
@@ -267,7 +267,7 @@ run("text learns persist Unicode across fixed chunk boundaries without changing 
 });
 
 run("concurrent first text learns share one project source and persist both documents", {
-  skip: process.env.RETAINDB_TEST_LOCAL_EMBEDDINGS !== "true",
+  skip: process.env.RETAINDB_TEST_LOCAL_EMBEDDINGS === "false",
   timeout: 180_000,
 }, async () => {
   const { ensureProject } = await import("../src/api/helpers.js");
@@ -494,7 +494,7 @@ run("reports chunk persistence failures instead of successful ingestion", async 
 });
 
 run("processes a queued document and persists the actual chunk count", {
-  skip: process.env.RETAINDB_TEST_LOCAL_EMBEDDINGS !== "true",
+  skip: process.env.RETAINDB_TEST_LOCAL_EMBEDDINGS === "false",
   timeout: 20_000,
 }, async () => {
   const { ensureProject } = await import("../src/api/helpers.js");

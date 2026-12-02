@@ -86,6 +86,17 @@ test("connect all --install writes runnable agent configuration", { timeout: 300
     }
     const codex = readFileSync(join(home, ".codex", "config.toml"), "utf8");
     assert.match(codex, /args = \["npx","-y","-p","@retaindb\/local","retaindb","mcp"\]/);
+
+    // A project baked into client configuration pins every session on the machine into
+    // that one graph, whatever directory it was started in. The session's repository
+    // names its project instead, so no installed file may carry RETAINDB_PROJECT.
+    for (const path of [join(home, ".codex", "config.toml"), join(home, ".claude.json"), join(xdg, "opencode", "opencode.json")]) {
+      const contents = readFileSync(path, "utf8");
+      assert.equal(contents.includes("RETAINDB_PROJECT"), false, `${path} must not pin a project`);
+    }
+    const plugin = readFileSync(join(work, ".retaindb", "opencode", "retaindb-capture.ts"), "utf8").replace(/undefined/g, "");
+    assert.match(plugin, /repositoryName/, "the OpenCode plugin must resolve the session repository at runtime");
+    assert.equal(plugin.includes('RETAINDB_PROJECT || "undefined"'), false, "the plugin must not pin a literal project");
   } finally {
     rmSync(work, { recursive: true, force: true });
   }

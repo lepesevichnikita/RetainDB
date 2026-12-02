@@ -2129,8 +2129,14 @@ function arg(name: string) {
   return undefined;
 }
 
-function mcpEnv(baseUrl: string, project: string) {
-  return { RETAINDB_BASE_URL: baseUrl, RETAINDB_PROJECT: project };
+/**
+ * The environment a client starts the server with. A project is NOT written here: baking
+ * one into client configuration files every session on the machine into that one graph,
+ * which is what a per-repository memory store must not do. The session's own repository
+ * names its project when it starts, exactly as the capture hooks resolve it.
+ */
+function mcpEnv(baseUrl: string, project?: string) {
+  return { RETAINDB_BASE_URL: baseUrl, ...(project ? { RETAINDB_PROJECT: project } : {}) };
 }
 
 /**
@@ -2144,7 +2150,7 @@ function cliInvocation(): string[] {
   return override ? override.split(/\s+/) : ["npx", "-y", "-p", "@retaindb/local", "retaindb"];
 }
 
-function connectConfig(target: string, baseUrl: string, project: string) {
+function connectConfig(target: string, baseUrl: string, project?: string) {
   const env = mcpEnv(baseUrl, project);
   const hookCommand = [...cliInvocation(), "hook"];
   const mcpCommand = [...cliInvocation(), "mcp"];
@@ -2156,7 +2162,7 @@ function connectConfig(target: string, baseUrl: string, project: string) {
       "",
       "[mcp_servers.retaindb.env]",
       `RETAINDB_BASE_URL = "${baseUrl}"`,
-      `RETAINDB_PROJECT = "${project}"`,
+      ...(project ? [`RETAINDB_PROJECT = "${project}"`] : []),
       "",
       "# Optional hook commands for Codex user hooks:",
       `# ${hookCommand.join(" ")} --kind=tool_result --agent=codex`,
@@ -2182,13 +2188,31 @@ function connectConfig(target: string, baseUrl: string, project: string) {
   }, null, 2);
 }
 
-function opencodePluginSource(baseUrl: string, project: string) {
+function opencodePluginSource(baseUrl: string, project?: string) {
   return `import type { Plugin } from "@opencode-ai/plugin";
+import { execFileSync } from "node:child_process";
+import { basename } from "node:path";
 
 const API = process.env.RETAINDB_BASE_URL || "${baseUrl}";
-const PROJECT = process.env.RETAINDB_PROJECT || "${project}";
+/** An explicitly configured project wins; otherwise the session's repository names it. */
+const EXPLICIT_PROJECT = process.env.RETAINDB_PROJECT || "${project ?? ""}";
+
+/** The repository a session runs in, or null outside one: a directory is not a project. */
+function repositoryName(cwd: string): string | null {
+  try {
+    const root = execFileSync("git", ["-C", cwd, "rev-parse", "--show-toplevel"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 500 }).trim();
+    return root ? basename(root) : null;
+  } catch {
+    return null;
+  }
+}
+
+function projectFor(cwd: string): string {
+  return EXPLICIT_PROJECT || repositoryName(cwd) || "default";
+}
 
 async function observe(sessionId: string, hookType: string, data: Record<string, unknown>) {
+  const cwd = String(data.cwd || process.cwd());
   try {
     await fetch(\`\${API.replace(/\\/+$/, "")}/retaindb/observe\`, {
       method: "POST",
@@ -2196,8 +2220,8 @@ async function observe(sessionId: string, hookType: string, data: Record<string,
       body: JSON.stringify({
         hookType,
         sessionId,
-        project: PROJECT,
-        cwd: data.cwd || process.cwd(),
+        project: projectFor(cwd),
+        cwd,
         timestamp: new Date().toISOString(),
         data,
       }),
@@ -2248,7 +2272,7 @@ export const RetainDBCapturePlugin: Plugin = async (ctx) => {
 
 function writeConnectSnippets(target = "all") {
   const baseUrl = process.env.RETAINDB_BASE_URL || `http://localhost:${DEFAULT_PORT}`;
-  const project = process.env.RETAINDB_PROJECT || DEFAULT_PROJECT;
+  const project = arg("project") || process.env.RETAINDB_PROJECT || undefined;
   const targets = target === "all" ? ["codex", "claude-code", "opencode", "antigravity"] : [target];
   const outputRoot = process.env.INIT_CWD || process.cwd();
   const dir = join(outputRoot, ".retaindb", "agent-bridge");
@@ -2305,7 +2329,7 @@ function stripTomlBlock(toml: string) {
   return out.join("\n").trimEnd();
 }
 
-function installCodexConfig(baseUrl: string, project: string) {
+function installCodexConfig(baseUrl: string, project?: string) {
   const dir = join(homedir(), ".codex");
   const path = join(dir, "config.toml");
   mkdirSync(dir, { recursive: true });
@@ -2316,7 +2340,7 @@ function installCodexConfig(baseUrl: string, project: string) {
   return path;
 }
 
-function installClaudeConfig(baseUrl: string, project: string) {
+function installClaudeConfig(baseUrl: string, project?: string) {
   const path = join(homedir(), ".claude.json");
   const config = readJsonFile(path);
   config.mcpServers = {
@@ -2378,7 +2402,7 @@ function findOpenCodeConfigPath(): string {
   return join(homedir(), ".config", "opencode", "opencode.json");
 }
 
-function installOpenCodeConfig(baseUrl: string, project: string): string {
+function installOpenCodeConfig(baseUrl: string, project?: string): string {
   // First write the plugin file
   const outputRoot = process.env.INIT_CWD || process.cwd();
   const pluginDir = join(outputRoot, ".retaindb", "opencode");
@@ -2561,7 +2585,7 @@ function indexerAvailable(): boolean {
 
 function installUserConfigs(target = "all") {
   const baseUrl = process.env.RETAINDB_BASE_URL || `http://localhost:${DEFAULT_PORT}`;
-  const project = process.env.RETAINDB_PROJECT || DEFAULT_PROJECT;
+  const project = arg("project") || process.env.RETAINDB_PROJECT || undefined;
   const targets = target === "all" ? ["codex", "claude-code", "opencode", "antigravity"] : [target];
   const installed: string[] = [];
   for (const item of targets) {

@@ -164,7 +164,12 @@ repository: two sessions that run from one home directory while editing
 different repositories must never share a graph, and a capture filed under a
 directory name mixes them. A project is a name, never a path — the Server
 answers `400 project must be a name, not a filesystem path` for an absolute
-path, a home-relative one or a Windows path. Plugin capture and session
+path, a home-relative one or a Windows path. The MCP server resolves the same
+way from the process it is started in, and `retaindb connect` writes no project
+into any client file: a project baked into client configuration would pin every
+session on the machine into one graph, whatever directory it was started in.
+Pass `--project <name>` or set `RETAINDB_PROJECT` only when one project really is
+intended for every session. Plugin capture and session
 lifecycle requests use that same project and send the configured API key on
 every request.
 

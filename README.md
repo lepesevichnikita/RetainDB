@@ -256,14 +256,30 @@ dashboard Overview states the same figure and names what sits outside it.
 
 Set `RERANK_MODE=off` on the server to skip optional model-based reranking,
 even for clients that request it. Search keeps its existing vector and lexical
-ranking, including local embeddings when `EMBEDDING_MODE=local`.
+ranking, including local embeddings when `EMBEDDING_MODE=local`. Reranking is
+a cross-encoder pass over the candidates and costs about a hundred seconds on
+CPU-only hardware, so a deployment that cannot afford it answers without it.
+
+`RETAINDB_QUERY_EMBED_TIMEOUT_MS` (default `2500`) bounds how long a query
+waits for its embedding. When the embedder misses that budget the answer is
+built from the lexical half and `meta.degraded.reasons` names
+`embedding_budget_exceeded`; an embedder that is down or unconfigured names
+`embedding_unavailable`. The answer is never silently presented as complete.
+
+The lexical half matches every word of a question first. When no chunk holds
+all of them it keeps the chunks that hold any of them, ranked by the same
+score, because a memory that answers nothing while the corpus holds the words
+is worse than a looser answer.
 
 The vector-index migration replaces the initially empty IVFFlat indexes
 with HNSW indexes. HNSW does not require training data, so retrieval can
 work immediately after the first import without rebuilding an index.
 
 The Server also supports `POST /v1/context/pack`, `POST /v1/context/delta`
-and `POST /v1/context/compress-output` without a cloud model. Context packs
+and `POST /v1/context/compress-output` without a cloud model. Both hook routes
+search the same hybrid way as `/v1/context/query` and each half races
+`RETAINDB_PACK_BUDGET_MS` (default `4000`), so a prompt hook answers with the
+documents it found instead of blocking the client on a slow embedder. Context packs
 combine indexed documents and memories within the requested project and
 token budget. An unchanged context hash returns an empty delta, which CLI and
 plugin hooks preserve rather than replacing it with the previous full context. Client `cwd`

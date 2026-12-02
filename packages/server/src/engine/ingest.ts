@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "crypto";
+import { Prisma } from "@prisma/client";
 import PQueue from "p-queue";
 import { prisma, type Transaction } from "../db/index.js";
 import { chunkText, type Chunk } from "./chunker.js";
@@ -23,6 +24,8 @@ const queue = new PQueue({ concurrency: WRITE_CONCURRENCY });
 const chunkWrites = new PQueue({ concurrency: WRITE_CONCURRENCY });
 const ENABLE_AUTO_EXTRACTION = process.env.DISABLE_AUTO_EXTRACTION !== "true";
 const EMBED_BATCH_SIZE = 500;
+/** Rows per INSERT: a document's chunks travel in a few statements instead of one each. */
+const CHUNK_INSERT_BATCH = 200;
 
 /**
  * The modes whose embedder answers a vector `chunks.embedding` cannot hold. gemini's
@@ -82,6 +85,7 @@ type EmbeddedChunk = {
 
 export async function ingestDocument(input: IngestDocumentInput, transaction?: Transaction) {
   const db = transaction ?? prisma;
+  const step = <T>(operation: () => Promise<T>): Promise<T> => chunkWrites.add(operation) as Promise<T>;
   const {
     sourceId,
     projectId,
@@ -99,16 +103,16 @@ export async function ingestDocument(input: IngestDocumentInput, transaction?: T
     sourceVersionId: explicitSourceVersionId,
   } = input;
 
-  const source = await db.source.findUnique({
+  const source = await step(() => db.source.findUnique({
     where: { id: sourceId },
     select: { id: true, activeVersionId: true, status: true },
-  });
+  }));
   if (!source) {
     throw new Error(`Source ${sourceId} not found for ingest.`);
   }
   const sourceVersionId =
     explicitSourceVersionId === undefined
-      ? await resolveSourceVersionForWrite(sourceId, transaction)
+      ? await step(() => resolveSourceVersionForWrite(sourceId, transaction))
       : explicitSourceVersionId;
 
   const contentHash = createHash("sha256").update(content).digest("hex");
@@ -137,24 +141,24 @@ export async function ingestDocument(input: IngestDocumentInput, transaction?: T
   };
 
   const existingDoc = sourceVersionId
-    ? await db.document.findFirst({
+    ? await step(() => db.document.findFirst({
         where: {
           sourceVersionId,
           externalId,
         },
         select: { id: true },
-      })
-    : await db.document.findFirst({
+      }))
+    : await step(() => db.document.findFirst({
         where: {
           sourceId,
           externalId,
           sourceVersionId: null,
         },
         select: { id: true },
-      });
+      }));
 
-  const doc = existingDoc
-    ? await db.document.update({
+  const doc = await step(async () => existingDoc
+    ? db.document.update({
         where: { id: existingDoc.id },
         data: {
           title,
@@ -172,7 +176,7 @@ export async function ingestDocument(input: IngestDocumentInput, transaction?: T
           sourceVersionId,
         },
       })
-    : await db.document.create({
+    : db.document.create({
         data: {
           sourceId,
           sourceVersionId,
@@ -189,13 +193,13 @@ export async function ingestDocument(input: IngestDocumentInput, transaction?: T
           indexedAt: null,
           status: "PROCESSING",
         },
-      });
+      }));
 
   let inserted: InsertedChunks;
   let readyDoc: typeof doc;
 
   try {
-    await db.chunk.deleteMany({ where: { documentId: doc.id } });
+    await step(() => db.chunk.deleteMany({ where: { documentId: doc.id } }));
 
     const embeddings = await embedSearchableChunks(chunking.chunks, input.embedTexts);
     const embeddedByTempId = new Map(embeddings.map((entry) => [entry.tempId, entry]));
@@ -216,10 +220,10 @@ export async function ingestDocument(input: IngestDocumentInput, transaction?: T
       embeddingModel: input.embeddingModel,
     });
 
-    readyDoc = await db.document.update({
+    readyDoc = await step(() => db.document.update({
       where: { id: doc.id },
       data: { status: "READY", indexedAt: new Date(), parseError: null },
-    });
+    }));
   } catch (error) {
     if (transaction) throw error;
     try {
@@ -251,7 +255,7 @@ export async function ingestDocument(input: IngestDocumentInput, transaction?: T
     }
   }
 
-  if (!input.skipSourceCountUpdate) await updateSourceCounts(sourceId, sourceVersionId, db);
+  if (!input.skipSourceCountUpdate) await step(() => updateSourceCounts(sourceId, sourceVersionId, db));
 
   return {
     ...readyDoc,
@@ -298,25 +302,55 @@ interface ChunkInsertTarget {
  */
 async function insertDocumentChunks(chunks: readonly Chunk[], target: ChunkInsertTarget): Promise<InsertedChunks> {
   const progress: ChunkInsertProgress = { chunkIds: [], leafChunkIds: [], errors: [] };
-  await chunkWrites.addAll(chunks.filter((chunk) => !chunk.parentTempId).map((chunk) => () => insertOneChunk(chunk, target, progress)));
+  await insertChunkPass(chunks.filter((chunk) => !chunk.parentTempId), target, progress);
   const children = chunks.filter((chunk) => chunk.parentTempId);
   if (progress.errors.length === 0 && children.length > 0) {
-    await chunkWrites.addAll(children.map((chunk) => () => insertOneChunk(chunk, target, progress)));
+    await insertChunkPass(children, target, progress);
   }
   if (progress.errors.length > 0) throw new AggregateError(progress.errors, "Failed to persist document chunks");
   return { chunkIds: progress.chunkIds, leafChunkIds: progress.leafChunkIds };
+}
+
+/** One pass of a document's chunks, batched, with a per-row fallback that keeps error attribution. */
+async function insertChunkPass(pass: readonly Chunk[], target: ChunkInsertTarget, progress: ChunkInsertProgress): Promise<void> {
+  for (let start = 0; start < pass.length; start += CHUNK_INSERT_BATCH) {
+    const batch = pass.slice(start, start + CHUNK_INSERT_BATCH);
+    try {
+      await chunkWrites.add(() => insertChunkRows(batch, target));
+      for (const chunk of batch) recordInsertedChunk(chunk, target, progress);
+    } catch {
+      for (const chunk of batch) await insertOneChunk(chunk, target, progress);
+    }
+  }
+}
+
+/** One statement for a whole batch; the vector travels as a literal because Prisma has no vector type. */
+async function insertChunkRows(batch: readonly Chunk[], target: ChunkInsertTarget): Promise<void> {
+  const rows = batch.map((chunk) => chunkRowValues(chunk, target));
+  await target.db.$executeRaw`
+    INSERT INTO "chunks" (
+      id, "documentId", "projectId", content, "chunkType", "chunkIndex", metadata,
+      "tokenCount", tokens, "searchContent", "contentHash", "parentChunkId", "sectionPath",
+      "headingPath", embedding, "createdAt", "updatedAt"
+    )
+    VALUES ${Prisma.join(rows)}
+  `;
 }
 
 /** One chunk row, with its failure collected so the rest of its pass still lands. */
 async function insertOneChunk(chunk: Chunk, target: ChunkInsertTarget, progress: ChunkInsertProgress): Promise<void> {
   try {
     await writeChunkRow(chunk, target);
-    const chunkId = target.ids.get(chunk.tempId)!;
-    progress.chunkIds.push(chunkId);
-    if (chunk.searchable) progress.leafChunkIds.push({ tempId: chunk.tempId, chunkId });
+    recordInsertedChunk(chunk, target, progress);
   } catch (error) {
     progress.errors.push(error);
   }
+}
+
+function recordInsertedChunk(chunk: Chunk, target: ChunkInsertTarget, progress: ChunkInsertProgress): void {
+  const chunkId = target.ids.get(chunk.tempId)!;
+  progress.chunkIds.push(chunkId);
+  if (chunk.searchable) progress.leafChunkIds.push({ tempId: chunk.tempId, chunkId });
 }
 
 /**
@@ -328,6 +362,18 @@ async function insertOneChunk(chunk: Chunk, target: ChunkInsertTarget, progress:
  * The vector travels as a literal because Prisma has no client type for `Unsupported("vector")`.
  */
 async function writeChunkRow(chunk: Chunk, target: ChunkInsertTarget): Promise<void> {
+  await target.db.$executeRaw`
+    INSERT INTO "chunks" (
+      id, "documentId", "projectId", content, "chunkType", "chunkIndex", metadata,
+      "tokenCount", tokens, "searchContent", "contentHash", "parentChunkId", "sectionPath",
+      "headingPath", embedding, "createdAt", "updatedAt"
+    )
+    VALUES ${chunkRowValues(chunk, target)}
+  `;
+}
+
+/** One row of the chunk insert, shared by the batched path and the single-row fallback. */
+function chunkRowValues(chunk: Chunk, target: ChunkInsertTarget): Prisma.Sql {
   const id = target.ids.get(chunk.tempId)!;
   const parentDbId = chunk.parentTempId ? target.ids.get(chunk.parentTempId) || null : null;
   const embedded = target.embeddings.get(chunk.tempId);
@@ -343,19 +389,12 @@ async function writeChunkRow(chunk: Chunk, target: ChunkInsertTarget): Promise<v
   const tokens = Math.ceil(chunk.content.length / 4);
   const searchContent = buildSearchContent(target.title, chunk.headingPath, chunk.sectionPath, chunk.content);
   const contentHash = evidenceDigest(chunk.content);
-  await target.db.$executeRaw`
-    INSERT INTO "chunks" (
-      id, "documentId", "projectId", content, "chunkType", "chunkIndex", metadata,
-      "tokenCount", tokens, "searchContent", "contentHash", "parentChunkId", "sectionPath",
-      "headingPath", embedding, "createdAt", "updatedAt"
-    )
-    VALUES (
-      ${id}::uuid, ${target.documentId}, ${target.projectId}, ${chunk.content}, ${chunk.chunkType}, ${chunk.chunkIndex},
-      ${metadataJson}::jsonb, ${tokens}, ${tokens},
-      ${searchContent}, ${contentHash}, ${parentDbId}, ${chunk.sectionPath || null}, ${chunk.headingPath || null},
-      ${embedding}::vector, NOW(), NOW()
-    )
-  `;
+  return Prisma.sql`(
+    ${id}::uuid, ${target.documentId}, ${target.projectId}, ${chunk.content}, ${chunk.chunkType}, ${chunk.chunkIndex},
+    ${metadataJson}::jsonb, ${tokens}, ${tokens},
+    ${searchContent}, ${contentHash}, ${parentDbId}, ${chunk.sectionPath || null}, ${chunk.headingPath || null},
+    ${embedding}::vector, NOW(), NOW()
+  )`;
 }
 
 async function embedSearchableChunks(chunks: ReturnType<typeof chunkText>["chunks"], embedTexts?: Embedder): Promise<EmbeddedChunk[]> {
@@ -404,32 +443,33 @@ async function updateSourceCounts(sourceId: string, sourceVersionId?: string | n
     return;
   }
 
-  const [docCount, chunkCount, errorCount] = await Promise.all([
-    db.document.count({
+  // Sequential on purpose: these three counts belong to one document's refresh, and the
+  // ingest gate bounds statements per document. Fanned out, four documents in flight ask
+  // the pool for twelve connections and the burst guard fails.
+  const docCount = await db.document.count({
       where: {
         sourceId,
         deletedAt: null,
         ...(source.activeVersionId ? { sourceVersionId: source.activeVersionId } : {}),
       },
-    }),
-    db.chunk.count({
-      where: {
-        document: {
-          sourceId,
-          deletedAt: null,
-          ...(source.activeVersionId ? { sourceVersionId: source.activeVersionId } : {}),
-        },
-      },
-    }),
-    db.document.count({
-      where: {
+    });
+  const chunkCount = await db.chunk.count({
+    where: {
+      document: {
         sourceId,
         deletedAt: null,
-        status: "ERROR",
         ...(source.activeVersionId ? { sourceVersionId: source.activeVersionId } : {}),
       },
-    }),
-  ]);
+    },
+  });
+  const errorCount = await db.document.count({
+    where: {
+      sourceId,
+      deletedAt: null,
+      status: "ERROR",
+      ...(source.activeVersionId ? { sourceVersionId: source.activeVersionId } : {}),
+    },
+  });
 
   await db.source.update({
     where: { id: sourceId },

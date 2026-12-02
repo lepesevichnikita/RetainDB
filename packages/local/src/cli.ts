@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import { serve } from "@hono/node-server";
 import { Hono } from "hono";
+import { embedLocal } from "@retaindb/embedding-core";
+import { execFileSync } from "node:child_process";
 import { randomUUID, createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -103,7 +105,6 @@ const BENCHMARK_DIR = join(RETAINDB_HOME, "benchmarks");
 const EMBEDDING_PROVIDER = process.env.RETAINDB_EMBEDDING_PROVIDER || "hash";
 const SKIP_DIRS = new Set([".git", "node_modules", "dist", "build", ".next", "coverage", ".turbo", ".cache", ".vercel", ".wrangler"]);
 const CODE_EXTENSIONS = new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".rs", ".go", ".java", ".cs", ".rb", ".php", ".md", ".mdx", ".json", ".toml", ".yaml", ".yml", ".css", ".scss", ".html", ".sql"]);
-let transformerPipeline: Promise<any> | null = null;
 
 function now() {
   return new Date().toISOString();
@@ -405,18 +406,10 @@ function hashEmbedding(text: string, dims = 96) {
   return vector.map((value) => Number((value / norm).toFixed(6)));
 }
 
+/** The CLI owns neither the loader nor the model: `@retaindb/embedding-core` is their single owner. */
 async function transformerEmbedding(text: string) {
-  if (!transformerPipeline) {
-    transformerPipeline = (async () => {
-      const dynamicImport = new Function("specifier", "return import(specifier)") as (specifier: string) => Promise<any>;
-      const transformers = await dynamicImport("@xenova/transformers");
-      return transformers.pipeline("feature-extraction", process.env.RETAINDB_EMBEDDING_MODEL || "Xenova/all-MiniLM-L6-v2");
-    })();
-  }
-  const extractor = await transformerPipeline;
-  const output = await extractor(text.slice(0, 8000), { pooling: "mean", normalize: true });
-  const raw = Array.from(output.data || output.tolist?.()?.[0] || []) as number[];
-  return raw.map((value) => Number(value.toFixed(6)));
+  const [vector] = await embedLocal([text.slice(0, 8000)], { model: process.env.RETAINDB_EMBEDDING_MODEL });
+  return vector.map((value) => Number(value.toFixed(6)));
 }
 
 async function embedText(text: string) {
@@ -2140,15 +2133,26 @@ function mcpEnv(baseUrl: string, project: string) {
   return { RETAINDB_BASE_URL: baseUrl, RETAINDB_PROJECT: project };
 }
 
+/**
+ * The command a hook or an MCP client runs. Hooks execute through a shell, so an
+ * installed binary can be named directly; the published package needs the `-p`
+ * form because npm derives its command from the package name, and a bare `local`
+ * would resolve to the shell builtin instead of the package.
+ */
+function cliInvocation(): string[] {
+  const override = process.env.RETAINDB_CLI_COMMAND?.trim();
+  return override ? override.split(/\s+/) : ["npx", "-y", "-p", "@retaindb/local", "retaindb"];
+}
+
 function connectConfig(target: string, baseUrl: string, project: string) {
   const env = mcpEnv(baseUrl, project);
-  const hookCommand = ["npx", "-y", "@retaindb/local", "hook"];
-  const mcpCommand = ["npx", "-y", "@retaindb/local", "mcp"];
+  const hookCommand = [...cliInvocation(), "hook"];
+  const mcpCommand = [...cliInvocation(), "mcp"];
   if (target === "codex") {
     return [
       "[mcp_servers.retaindb]",
       'command = "npx"',
-      'args = ["-y", "@retaindb/local", "mcp"]',
+      `args = ${JSON.stringify([...cliInvocation(), "mcp"])}`,
       "",
       "[mcp_servers.retaindb.env]",
       `RETAINDB_BASE_URL = "${baseUrl}"`,
@@ -2158,6 +2162,9 @@ function connectConfig(target: string, baseUrl: string, project: string) {
       `# ${hookCommand.join(" ")} --kind=tool_result --agent=codex`,
     ].join("\n");
   }
+  if (target === "antigravity") {
+    return JSON.stringify({ retaindb: antigravityHookGroup() }, null, 2);
+  }
   if (target === "opencode") {
     return JSON.stringify({
       mcp: { retaindb: { type: "local", command: mcpCommand, env, enabled: true } },
@@ -2166,7 +2173,7 @@ function connectConfig(target: string, baseUrl: string, project: string) {
     }, null, 2);
   }
   return JSON.stringify({
-    mcpServers: { retaindb: { command: "npx", args: ["-y", "@retaindb/local", "mcp"], env } },
+    mcpServers: { retaindb: { command: "npx", args: [...cliInvocation(), "mcp"], env } },
     hooks: {
       UserPromptSubmit: hookCommand.concat(["--kind=prompt", "--agent=claude-code"]),
       PostToolUse: hookCommand.concat(["--kind=tool_result", "--agent=claude-code"]),
@@ -2242,7 +2249,7 @@ export const RetainDBCapturePlugin: Plugin = async (ctx) => {
 function writeConnectSnippets(target = "all") {
   const baseUrl = process.env.RETAINDB_BASE_URL || `http://localhost:${DEFAULT_PORT}`;
   const project = process.env.RETAINDB_PROJECT || DEFAULT_PROJECT;
-  const targets = target === "all" ? ["codex", "claude-code", "opencode"] : [target];
+  const targets = target === "all" ? ["codex", "claude-code", "opencode", "antigravity"] : [target];
   const outputRoot = process.env.INIT_CWD || process.cwd();
   const dir = join(outputRoot, ".retaindb", "agent-bridge");
   mkdirSync(dir, { recursive: true });
@@ -2260,7 +2267,7 @@ function writeConnectSnippets(target = "all") {
     }
   }
   console.log("");
-  console.log("Merge these snippets into the agent config. Start RetainDB Local with `npx -y @retaindb/local` first.");
+  console.log("Merge these snippets into the agent config. Start RetainDB Local with `npx -y -p @retaindb/local retaindb` first.");
 }
 
 function backupPath(path: string) {
@@ -2314,21 +2321,52 @@ function installClaudeConfig(baseUrl: string, project: string) {
   const config = readJsonFile(path);
   config.mcpServers = {
     ...(config.mcpServers || {}),
-    retaindb: { command: "npx", args: ["-y", "@retaindb/local", "mcp"], env: { ...mcpEnv(baseUrl, project), RETAINDB_AUTO_CONTEXT: "true", RETAINDB_TOKEN_BUDGET: "1200", RETAINDB_COMPRESS_TOOL_OUTPUT: "true" } },
+    retaindb: { command: "npx", args: [...cliInvocation(), "mcp"], env: { ...mcpEnv(baseUrl, project), RETAINDB_AUTO_CONTEXT: "true", RETAINDB_TOKEN_BUDGET: "1200", RETAINDB_COMPRESS_TOOL_OUTPUT: "true" } },
   };
   writeJsonFile(path, config);
   const settingsPath = join(homedir(), ".claude", "settings.json");
   const settings = readJsonFile(settingsPath);
   settings.hooks = {
     ...(settings.hooks || {}),
-    UserPromptSubmit: [{ hooks: [{ type: "command", command: "npx -y @retaindb/local hook --kind=prompt --agent=claude-code", env: { RETAINDB_AUTO_CONTEXT: "true", RETAINDB_TOKEN_BUDGET: "1200" } }] }],
-    PreToolUse: [{ hooks: [{ type: "command", command: "npx -y @retaindb/local hook --kind=pre_tool_use --agent=claude-code", env: { RETAINDB_AUTO_CONTEXT: "true", RETAINDB_TOKEN_BUDGET: "1200" } }] }],
-    PostToolUse: [{ hooks: [{ type: "command", command: "npx -y @retaindb/local hook --kind=tool_result --agent=claude-code", env: { RETAINDB_COMPRESS_TOOL_OUTPUT: "true", RETAINDB_TOKEN_BUDGET: "1200" } }] }],
-    PreCompact: [{ hooks: [{ type: "command", command: "npx -y @retaindb/local hook --kind=pre_compact --agent=claude-code", env: { RETAINDB_AUTO_CONTEXT: "true", RETAINDB_TOKEN_BUDGET: "1200" } }] }],
-    Stop: [{ hooks: [{ type: "command", command: "npx -y @retaindb/local hook --kind=session_end --agent=claude-code" }] }],
+    UserPromptSubmit: [{ hooks: [{ type: "command", command: [...cliInvocation(), "hook", "--kind=prompt", "--agent=claude-code"].join(" "), env: { RETAINDB_AUTO_CONTEXT: "true", RETAINDB_TOKEN_BUDGET: "1200" } }] }],
+    PreToolUse: [{ hooks: [{ type: "command", command: [...cliInvocation(), "hook", "--kind=pre_tool_use", "--agent=claude-code"].join(" "), env: { RETAINDB_AUTO_CONTEXT: "true", RETAINDB_TOKEN_BUDGET: "1200" } }] }],
+    PostToolUse: [{ hooks: [{ type: "command", command: [...cliInvocation(), "hook", "--kind=tool_result", "--agent=claude-code"].join(" "), env: { RETAINDB_COMPRESS_TOOL_OUTPUT: "true", RETAINDB_TOKEN_BUDGET: "1200" } }] }],
+    PreCompact: [{ hooks: [{ type: "command", command: [...cliInvocation(), "hook", "--kind=pre_compact", "--agent=claude-code"].join(" "), env: { RETAINDB_AUTO_CONTEXT: "true", RETAINDB_TOKEN_BUDGET: "1200" } }] }],
+    Stop: [{ hooks: [{ type: "command", command: [...cliInvocation(), "hook", "--kind=session_end", "--agent=claude-code"].join(" ") }] }],
   };
   writeJsonFile(settingsPath, settings);
   return `${path}, ${settingsPath}`;
+}
+
+/**
+ * Antigravity loads hooks from ~/.gemini/config/hooks.json for the App, the CLI
+ * and the IDE alike, keeps one named group per tool, and reads hook stdout as
+ * JSON. SessionStart, PreInvocation and Stop take a flat handler list; the tool
+ * events wrap handlers in a matcher.
+ */
+function antigravityHookGroup() {
+  const handlers = (kind: string) => [{
+    type: "command",
+    command: [...cliInvocation(), "hook", "--agent=antigravity", `--kind=${kind}`].join(" "),
+    timeout: 30,
+  }];
+  return {
+    SessionStart: handlers("session_start"),
+    PreInvocation: handlers("prompt"),
+    PreToolUse: [{ matcher: "run_command|edit_file|write_file|read_file|call_mcp_tool|mcp_.*", hooks: handlers("pre_tool_use") }],
+    PostToolUse: [{ matcher: ".*", hooks: handlers("tool_result") }],
+    Stop: handlers("session_end"),
+  };
+}
+
+function installAntigravityHooks(): string {
+  const dir = join(homedir(), ".gemini", "config");
+  const path = join(dir, "hooks.json");
+  mkdirSync(dir, { recursive: true });
+  const current = readJsonFile(path);
+  current.retaindb = antigravityHookGroup();
+  writeJsonFile(path, current);
+  return path;
 }
 
 function findOpenCodeConfigPath(): string {
@@ -2508,24 +2546,40 @@ async function runMcp() {
   console.error(`[retaindb-local] MCP running on stdio (${baseUrl}, project: ${project})`);
 }
 
+/**
+ * Session starts index the repository through `retaindb-index`. Report whether
+ * that binary is present instead of promising a feature the machine lacks.
+ */
+function indexerAvailable(): boolean {
+  try {
+    execFileSync("which", ["retaindb-index"], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function installUserConfigs(target = "all") {
   const baseUrl = process.env.RETAINDB_BASE_URL || `http://localhost:${DEFAULT_PORT}`;
   const project = process.env.RETAINDB_PROJECT || DEFAULT_PROJECT;
-  const targets = target === "all" ? ["codex", "claude-code", "opencode"] : [target];
+  const targets = target === "all" ? ["codex", "claude-code", "opencode", "antigravity"] : [target];
   const installed: string[] = [];
   for (const item of targets) {
     if (item === "codex") installed.push(installCodexConfig(baseUrl, project));
     if (item === "claude-code") installed.push(installClaudeConfig(baseUrl, project));
     if (item === "opencode") installed.push(installOpenCodeConfig(baseUrl, project));
+    if (item === "antigravity") installed.push(installAntigravityHooks());
   }
-  console.log(JSON.stringify({ installed, note: "Backups were written next to changed config files." }, null, 2));
+  const indexer = indexerAvailable() ? "retaindb-index is installed; every session indexes its repository" : "install the indexer once: npm i -g --install-links ./packages/local-indexer";
+  console.log(JSON.stringify({ installed, auto_index: indexer, note: "Backups were written next to changed config files." }, null, 2));
 }
 
 async function runHook() {
-  const baseUrl = process.env.RETAINDB_BASE_URL || `http://localhost:${DEFAULT_PORT}`;
+  const { API_KEY, HOOK_EMBEDDING_MODE, HOOK_MACHINE, resolveHookBaseUrl, resolveHookProject } = await import("../plugin/scripts/_config.mjs");
+  const baseUrl = resolveHookBaseUrl(`http://localhost:${DEFAULT_PORT}`);
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (API_KEY) headers.Authorization = `Bearer ${API_KEY}`;
   const kind = arg("kind") || "tool_result";
-  const agentId = arg("agent") || process.env.RETAINDB_AGENT_ID || "agent";
-  const sessionId = arg("session") || process.env.RETAINDB_SESSION_ID || `session-${new Date().toISOString().slice(0, 10)}`;
   const summaryArg = arg("summary");
   let stdin = "";
   if (!process.stdin.isTTY) {
@@ -2533,17 +2587,28 @@ async function runHook() {
   }
   let data: any = {};
   try {
-    data = stdin.trim() ? JSON.parse(stdin) : {};
+    data = (stdin.trim() ? JSON.parse(stdin) : {}) ?? {};
   } catch {
     data = { raw: stdin.slice(0, 12000) };
   }
-  const project = process.env.RETAINDB_PROJECT || data.project || data.cwd || DEFAULT_PROJECT;
+  const project = resolveHookProject(data);
+  const agentId = arg("agent") || process.env.RETAINDB_AGENT_ID || hookIdentity(data.agent_id, data.agentId) || "agent";
+  const sessionId = arg("session") || process.env.RETAINDB_SESSION_ID || hookIdentity(data.session_id, data.sessionId)
+    || `session-${new Date().toISOString().slice(0, 10)}`;
+  if (HOOK_EMBEDDING_MODE === "invalid") return;
+  if (HOOK_EMBEDDING_MODE === "workstation") {
+    const { captureOnWorkstation } = await import("../plugin/scripts/_capture.mjs");
+    return captureOnWorkstation({ baseUrl, project, sessionId, agentId, kind, data, summary: summaryArg });
+  }
+  if (agentId === "antigravity" || typeof data.hookEventName === "string") {
+    return runAntigravityHook({ baseUrl, headers, project, sessionId, agentId, data, summary: summaryArg });
+  }
   const autoContext = process.env.RETAINDB_AUTO_CONTEXT !== "false" && ["prompt", "pre_tool_use", "pre_compact"].includes(kind);
   if (autoContext) {
     try {
       const res = await fetch(`${baseUrl}/v1/context/pack`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({
           project,
           query: summaryArg || data.prompt || data.message || data.tool_input || data.tool_name || kind,
@@ -2555,7 +2620,7 @@ async function runHook() {
       });
       if (res.ok) {
         const body = await res.json();
-        const text = body.delta_context || body.context;
+        const text = body.delta_context ?? body.context;
         if (text) process.stdout.write(`\nRetainDB compact context:\n${text}\n`);
       }
     } catch {}
@@ -2566,7 +2631,7 @@ async function runHook() {
       if (raw.length > 1200) {
         const res = await fetch(`${baseUrl}/v1/context/compress-output`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers,
           body: JSON.stringify({ output: raw, token_budget: Number(process.env.RETAINDB_TOKEN_BUDGET || 1200) }),
         });
         if (res.ok) {
@@ -2582,14 +2647,81 @@ async function runHook() {
   const summary = summaryArg || stdin.slice(0, 4000).trim() || `${agentId} ${kind}`;
   await fetch(`${baseUrl}/v1/agent-events`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify({
       project,
       session_id: sessionId,
       agent_id: agentId,
+      machine: HOOK_MACHINE,
       event: { kind, summary, details: JSON.stringify(data).slice(0, 12000), timestamp: now() },
     }),
   }).catch(() => {});
+}
+
+/**
+ * Antigravity reads hook stdout as JSON and logs anything else as a hook error,
+ * so this adapter answers the documented contract instead of printing prose:
+ * PreToolUse gates the call, SessionStart and PreInvocation inject context, the
+ * remaining events answer with an empty object.
+ */
+async function runAntigravityHook(input: {
+  baseUrl: string; headers: Record<string, string>; project: string;
+  sessionId: string; agentId: string; data: any; summary?: string;
+}) {
+  const event = String(input.data.hookEventName || "");
+  const sessionId = hookIdentity(input.data.conversationId) || input.sessionId;
+  const kind = event === "SessionStart" ? "session_start"
+    : event === "PreInvocation" ? "prompt"
+    : event === "PreToolUse" ? "pre_tool_use"
+    : event === "PostToolUse" ? "tool_result"
+    : event === "Stop" ? "session_end"
+    : "tool_result";
+  const query = hookIdentity(input.data.lastUserInput, input.data.toolCall?.name) || event.toLowerCase();
+  let context: string | undefined;
+  if (process.env.RETAINDB_AUTO_CONTEXT !== "false" && (event === "SessionStart" || event === "PreInvocation")) {
+    try {
+      const res = await fetch(`${input.baseUrl}/v1/context/pack`, {
+        method: "POST",
+        headers: input.headers,
+        body: JSON.stringify({
+          project: input.project,
+          query,
+          cwd: input.data.cwd || (Array.isArray(input.data.workspacePaths) ? input.data.workspacePaths[0] : undefined) || process.cwd(),
+          token_budget: Number(process.env.RETAINDB_TOKEN_BUDGET || 1200),
+        }),
+      });
+      if (res.ok) {
+        const body = await res.json();
+        context = body.delta_context ?? body.context ?? undefined;
+      }
+    } catch {}
+  }
+  await fetch(`${input.baseUrl}/v1/agent-events`, {
+    method: "POST",
+    headers: input.headers,
+    body: JSON.stringify({
+      project: input.project,
+      session_id: sessionId,
+      agent_id: "antigravity",
+      machine: (await import("../plugin/scripts/_config.mjs")).HOOK_MACHINE,
+      event: {
+        kind,
+        summary: input.summary || input.data.lastUserInput || input.data.toolCall?.name || event || kind,
+        details: JSON.stringify({ cwd: input.data.cwd, tool: input.data.toolCall, error: input.data.error, model: input.data.modelName }).slice(0, 12000),
+        timestamp: now(),
+      },
+    }),
+  }).catch(() => {});
+  const answer = event === "PreToolUse"
+    ? { decision: "allow" }
+    : (event === "SessionStart" || event === "PreInvocation") && context
+      ? { injectSteps: [{ systemMessage: { systemMessage: `RetainDB context:\n${context}`, metadata: { source: "retaindb" } } }] }
+      : {};
+  process.stdout.write(JSON.stringify(answer));
+}
+
+function hookIdentity(...values: unknown[]) {
+  return values.find((value): value is string => typeof value === "string" && value.trim().length > 0)?.trim();
 }
 
 async function runDemo() {

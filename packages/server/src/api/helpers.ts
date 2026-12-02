@@ -1,4 +1,7 @@
+import { HTTPException } from "hono/http-exception";
+
 import { prisma } from "../db/index.js";
+import { isProjectName } from "./project-ref.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 export const DEFAULT_PROJECT_REF = "default";
@@ -71,18 +74,29 @@ export async function ensureProject(
   isAdmin?: boolean
 ) {
   const ref = (projectRef || "").trim() || DEFAULT_PROJECT_REF;
+  if (!isProjectName(ref)) {
+    throw new HTTPException(400, { message: "project must be a name, not a filesystem path" });
+  }
   const resolved = await resolveProjectReference(orgId, ref, isAdmin);
   if (resolved) return resolved;
 
   // Auto-create the project — never 404 on a missing project
   const slug = slugifyRef(ref);
-  return prisma.project.create({
-    data: {
-      orgId,
-      name: ref,
-      slug: slug || DEFAULT_PROJECT_REF,
-    },
-  });
+  try {
+    return await prisma.project.create({
+      data: {
+        orgId,
+        name: ref,
+        slug: slug || DEFAULT_PROJECT_REF,
+      },
+    });
+  } catch (error) {
+    if (error && typeof error === "object" && "code" in error && error.code === "P2002") {
+      const concurrent = await resolveProjectReference(orgId, ref, isAdmin);
+      if (concurrent) return concurrent;
+    }
+    throw error;
+  }
 }
 
 export function getEffectiveOrgId(

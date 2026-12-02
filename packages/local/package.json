@@ -1,10 +1,9 @@
 {
   "name": "@retaindb/local",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "RetainDB Local - one-process persistent memory for coding agents",
   "type": "module",
   "bin": {
-    "local": "dist/cli.js",
     "retaindb": "dist/cli.js",
     "retaindb-local": "dist/cli.js"
   },
@@ -16,8 +15,9 @@
     "package.json"
   ],
   "scripts": {
-    "build": "tsup src/cli.ts --format esm --out-dir dist",
+    "build": "pnpm --filter @retaindb/embedding-core run build && tsup src/cli.ts --format esm --out-dir dist",
     "dev": "tsx src/cli.ts",
+    "test": "pnpm --filter @retaindb/embedding-core run build && node --test test/*.test.mjs",
     "typecheck": "tsc --noEmit",
     "prepublishOnly": "npm run build"
   },
@@ -57,7 +57,8 @@
     "@types/node": "^22.0.0",
     "tsup": "^8.3.0",
     "tsx": "^4.19.0",
-    "typescript": "^5.7.0"
+    "typescript": "^5.7.0",
+    "@retaindb/embedding-core": "workspace:*"
   },
   "engines": {
     "node": ">=18.0.0"

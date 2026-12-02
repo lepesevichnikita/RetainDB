@@ -3,6 +3,7 @@
  * Handles large file uploads asynchronously with webhook notifications
  */
 
+import PQueue from "p-queue";
 import { prisma } from "../db/index.js";
 import { ingestDocument } from "./ingest.js";
 import { ingestSession } from "./memory/index.js";
@@ -66,8 +67,17 @@ export interface IngestionConversation {
   metadata?: Record<string, any>;
 }
 
+/**
+ * Jobs used to start the moment they were created, so one index run opened as
+ * many concurrent jobs as it had files and every one of them asked the pool for
+ * connections; the documents then failed with P2028 while the content was fine.
+ * A job is now gated, and the gate is the one number an operator tunes.
+ */
+const JOB_CONCURRENCY = Math.max(1, Number(process.env.RETAINDB_INGEST_JOB_CONCURRENCY ?? 2) || 2);
+
 class IngestionQueue {
   private processing = new Map<string, boolean>();
+  private readonly jobs = new PQueue({ concurrency: JOB_CONCURRENCY });
   private maxConcurrent = 50;
 
   async createJob(params: {
@@ -98,7 +108,7 @@ class IngestionQueue {
         total_documents, processed_documents, total_chunks, processed_chunks,
         webhook_url, metadata, created_at, updated_at
       ) VALUES (
-        ${jobId}::uuid, ${params.orgId}::uuid, ${params.projectId}::uuid, ${params.userId}, 'PENDING',
+        ${jobId}, ${params.orgId}, ${params.projectId}, ${params.userId}, 'PENDING',
         ${totalItems}, 0, 0, 0,
         ${params.webhookUrl || null}, ${JSON.stringify({
           chunkSize: params.chunkSize || 1000,
@@ -212,15 +222,15 @@ class IngestionQueue {
           INSERT INTO ingestion_documents (
             id, job_id, project_id, title, content, url, metadata, status, created_at, updated_at
           ) VALUES (
-            ${item.id}::uuid, ${item.jobId}::uuid, ${item.projectId}::uuid, ${item.title}, ${item.content},
+            ${item.id}, ${item.jobId}, ${item.projectId}, ${item.title}, ${item.content},
             ${item.url}, ${JSON.stringify(item.metadata)}::jsonb, ${item.status}, NOW(), NOW()
           )
         `;
       }
     }
 
-    // Start processing asynchronously (fire and forget)
-    this.processJob(jobId).catch(err => {
+    // Queue the job behind the gate; a burst waits instead of flooding the pool.
+    this.jobs.add(() => this.processJob(jobId)).catch(err => {
       console.error(`[IngestionQueue] Job ${jobId} failed:`, err);
     });
 
@@ -237,7 +247,7 @@ class IngestionQueue {
     try {
       // Get job details
       const jobRows = await prisma.$queryRaw<any[]>`
-        SELECT * FROM ingestion_jobs WHERE id = ${jobId}::uuid
+        SELECT * FROM ingestion_jobs WHERE id = ${jobId}
       `;
 
       if (jobRows.length === 0) {
@@ -249,7 +259,7 @@ class IngestionQueue {
       // Get pending documents
       const documents = await prisma.$queryRaw<any[]>`
         SELECT * FROM ingestion_documents
-        WHERE job_id = ${jobId}::uuid AND status = 'PENDING'
+        WHERE job_id = ${jobId} AND status = 'PENDING'
         ORDER BY created_at ASC
       `;
 
@@ -299,6 +309,13 @@ class IngestionQueue {
           progress: (progress / job.total_documents) * 100,
           timestamp: new Date().toISOString(),
         });
+      }
+
+      const failures = await prisma.$queryRaw<Array<{ count: bigint | string }>>`
+        SELECT COUNT(*) AS count FROM ingestion_documents WHERE job_id = ${jobId} AND status = 'FAILED'
+      `;
+      if (Number(failures[0]?.count || 0) > 0) {
+        throw new Error("One or more ingestion documents failed");
       }
 
       // Get final chunk count

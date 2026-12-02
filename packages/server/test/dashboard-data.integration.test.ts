@@ -715,10 +715,18 @@ run("shared graph rebuild publishes chunk-derived relations and preserves manual
   const building = await (await read("graph", { scope: "shared", q: "Rebuild Alpha" })).json();
   assert.ok(!JSON.stringify(building).includes(hidden), "a foreign project's chunk must never reach the serving graph");
   await runDashboardRebuildBatch();
-  await runDashboardRebuildBatch();
-  const queue = await (await read("queue", { scope: "shared" })).json();
-  const job = queue.jobs.find((item: { id: string }) => item.id === id);
-  assert.deepEqual([job?.status, job?.processed, job?.total], ["completed", 2, 2], job?.error);
+  // Every test file shares one database, so a batch may spend its turn on another file's
+  // queued job. Drive batches until this job settles, bounded so a job that never settles
+  // still fails here instead of looping.
+  const settleDeadline = Date.now() + 30_000;
+  let settled: { status?: string; processed?: number; total?: number; error?: string } | undefined;
+  while (Date.now() < settleDeadline) {
+    const queue = await (await read("queue", { scope: "shared" })).json();
+    settled = queue.jobs.find((item: { id: string }) => item.id === id);
+    if (settled?.status !== "running" && settled?.status !== "queued") break;
+    await runDashboardRebuildBatch();
+  }
+  assert.deepEqual([settled?.status, settled?.processed, settled?.total], ["completed", 2, 2], settled?.error);
   const graph = await (await read("graph", { scope: "shared", q: "Rebuild Alpha" })).json();
   // A graph chunk is applied as it is extracted, so an attempt that later fails keeps what
   // it already evidenced. What must always hold: nothing served is withdrawn, and a

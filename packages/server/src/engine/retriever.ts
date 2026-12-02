@@ -32,7 +32,14 @@ function getOpenAIClient(): OpenAI {
 // gives up. The vector half therefore gets a budget; the answer then comes from
 // the lexical half and says it is partial, while the embedding finishes in the
 // background so the next identical question is answered in full.
-const QUERY_EMBED_BUDGET_MS = Number(process.env.RETAINDB_QUERY_EMBED_TIMEOUT_MS ?? 2500) || 2500;
+/** 0 or a negative value disables the budget; only an unset or unparsable value falls back to the default. */
+function readQueryEmbedBudget(): number {
+  const configured = process.env.RETAINDB_QUERY_EMBED_TIMEOUT_MS;
+  if (configured === undefined || configured.trim() === "") return 2500;
+  const parsed = Number(configured);
+  return Number.isFinite(parsed) ? parsed : 2500;
+}
+export const QUERY_EMBED_BUDGET_MS = readQueryEmbedBudget();
 const embedQuery = memoiseByQuery((text: string) => embedSingleWithModel(text));
 const RERANK_MODE = process.env.RERANK_MODE || "balanced";
 const RERANK_PROVIDER = process.env.RERANK_PROVIDER || "local";

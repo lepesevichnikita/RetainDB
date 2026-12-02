@@ -261,7 +261,9 @@ a cross-encoder pass over the candidates and costs about a hundred seconds on
 CPU-only hardware, so a deployment that cannot afford it answers without it.
 
 `RETAINDB_QUERY_EMBED_TIMEOUT_MS` (default `2500`) bounds how long a query
-waits for its embedding. When the embedder misses that budget the answer is
+waits for its embedding. `0` removes the bound: the query waits for the
+embedding and answers in full, which is the right setting for a fast embedder.
+When the embedder misses the budget the answer is
 built from the lexical half and `meta.degraded.reasons` names
 `embedding_budget_exceeded`; an embedder that is down or unconfigured names
 `embedding_unavailable`. The answer is never silently presented as complete.

@@ -11,6 +11,7 @@ import {
   dequeueChunkEmbeddingJob,
   enqueueMemoryEmbeddingJob,
   enqueueChunkEmbeddingJob,
+  isEmbeddingQueueAvailable,
   EmbeddingJob,
 } from "../queue.js";
 
@@ -83,9 +84,21 @@ async function requeueJob(job: EmbeddingJob, queue: "memory" | "chunk"): Promise
 
 let isRunning = false;
 
+/** What the worker is actually doing, for health checks and tests. */
+export function embeddingWorkerStatus(): { polling: boolean; queue: "available" | "absent" } {
+  return { polling: isRunning && isEmbeddingQueueAvailable(), queue: isEmbeddingQueueAvailable() ? "available" : "absent" };
+}
+
 export async function startEmbeddingWorker(): Promise<void> {
   if (isRunning) {
     console.log("[Worker] Embedding worker already running");
+    return;
+  }
+
+  // No queue means no work: a loop here would wake ten times a second for the life of
+  // the process, asking lists that do not exist.
+  if (!isEmbeddingQueueAvailable()) {
+    console.log("[Worker] No embedding queue configured; the worker stays idle");
     return;
   }
 

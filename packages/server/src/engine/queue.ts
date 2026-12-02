@@ -22,6 +22,11 @@ function getRedis() {
   return getRedisClient();
 }
 
+/** Whether an embedding queue exists at all: without Redis the lists do not exist. */
+export function isEmbeddingQueueAvailable(): boolean {
+  return Boolean(getRedisClient());
+}
+
 async function callRedis(rc: any, methods: string[], ...args: any[]) {
   for (const method of methods) {
     const fn = rc?.[method];

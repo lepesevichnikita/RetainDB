@@ -2,10 +2,10 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { execFile as execFileCallback, spawnSync } from "child_process";
+import { execFile as execFileCallback, execFileSync, spawnSync } from "child_process";
 import { promisify } from "util";
 import { readdirSync, readFileSync, statSync } from "fs";
-import { join, relative, extname } from "path";
+import { basename, join, relative, extname } from "path";
 import { userInfo } from "os";
 import { createHash } from "crypto";
 import { RetainDBContext } from "@retaindb/sdk";
@@ -43,7 +43,7 @@ function makeClient(project?: string): RetainDBContext {
 
 const client = makeClient(DEFAULT_PROJECT);
 const knowledgeClient = makeClient();
-let cachedProject: string | undefined;
+
 
 // ─── Server ────────────────────────────────────────────────────────────────
 
@@ -68,23 +68,33 @@ function err(message: string) {
   return { content: [{ type: "text" as const, text: JSON.stringify(buildPrimaryToolError(message, { code: "tool_error" }), null, 2) }] };
 }
 
+/**
+ * The repository a session runs in.
+ *
+ * A project is the repository, resolved in the session's own process, the same rule the
+ * capture hooks use. It is never the first project the API returns and never a value
+ * baked into client configuration: both pin every session on a machine into one graph,
+ * which is exactly what a per-repository memory store must not do.
+ */
+function repositoryName(cwd: string): string | null {
+  try {
+    const root = execFileSync("git", ["-C", cwd, "rev-parse", "--show-toplevel"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 500,
+    }).trim();
+    return root ? basename(root) : null;
+  } catch {
+    return null;
+  }
+}
+
+const SESSION_CWD = process.env.RETAINDB_SESSION_CWD?.trim() || process.cwd();
+const SESSION_PROJECT = process.env.RETAINDB_PROJECT?.trim() || repositoryName(SESSION_CWD) || "default";
+
 async function resolveProject(explicit?: string): Promise<string> {
   if (explicit?.trim()) return explicit.trim();
-  if (cachedProject) return cachedProject;
-  try {
-    const { projects } = await client.listProjects();
-    const first = projects?.[0];
-    if (first) {
-      cachedProject = first.slug || first.name || first.id;
-      return cachedProject;
-    }
-    // No projects exist — auto-create "default"
-    const created = await client.createProject({ name: "default" });
-    cachedProject = (created as any).slug || (created as any).name || "default";
-    return cachedProject ?? "default";
-  } catch {
-    return DEFAULT_PROJECT || "default";
-  }
+  return SESSION_PROJECT;
 }
 
 function defaultUserId(): string {

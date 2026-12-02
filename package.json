@@ -12,7 +12,6 @@
     "local": "corepack pnpm --filter @retaindb/local dev",
     "local:demo": "corepack pnpm --filter @retaindb/local dev demo",
     "agent:setup": "corepack pnpm --filter @retaindb/local dev connect all",
-    "lint": "turbo run lint",
     "typecheck": "turbo run typecheck",
     "typecheck:server": "pnpm --filter @retaindb/server typecheck",
     "clean": "turbo run clean"

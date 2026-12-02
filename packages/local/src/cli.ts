@@ -6,7 +6,7 @@ import { execFileSync } from "node:child_process";
 import { randomUUID, createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { listBrainFileTree, readBrainFile, syncBrainFilesystem, writeAgentBrainFile } from "./filesystem/index.js";
 import { SourceStore } from "./sources/store.js";
 import { runSourceSync, describeConnectors, newSourceId } from "./sources/sync.js";
@@ -97,7 +97,27 @@ const LOW_SIGNAL_PATTERNS = [
 ];
 
 const DEFAULT_PORT = Number(process.env.RETAINDB_PORT || process.env.PORT || 3111);
-const DEFAULT_PROJECT = process.env.RETAINDB_PROJECT || "default";
+/**
+ * The repository a process runs in, or null outside one.
+ *
+ * A project is a repository, never the directory a shell happens to stand in: two
+ * sessions that share a home directory while editing different repositories must not
+ * share a graph. This is the same rule the capture hooks and the MCP server apply.
+ */
+function repositoryName(cwd: string): string | null {
+  try {
+    const root = execFileSync("git", ["-C", cwd, "rev-parse", "--show-toplevel"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 500,
+    }).trim();
+    return root ? basename(root) : null;
+  } catch {
+    return null;
+  }
+}
+
+const DEFAULT_PROJECT = process.env.RETAINDB_PROJECT || repositoryName(process.cwd()) || "default";
 const RETAINDB_HOME = resolve(process.env.RETAINDB_HOME || join(homedir(), ".retaindb"));
 const STORE_PATH = resolve(process.env.RETAINDB_STORE || join(RETAINDB_HOME, "local-store.json"));
 const JOURNAL_PATH = `${STORE_PATH}.journal.jsonl`;

@@ -88,3 +88,53 @@ test("a hook files under the repository it runs in, not the machine default", { 
   }
   assert.ok(!projects.includes("retaindb"), `the machine default must not win over the repository, saw ${JSON.stringify(projects)}`);
 });
+
+/**
+ * The bundled MCP server has the same rule. A client starts `retaindb mcp` in its own
+ * session directory, so a server started in another repository must post that
+ * repository's name on every request instead of the machine default.
+ */
+function callContextTool(cwd, baseUrl) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("RETAINDB_")));
+  Object.assign(env, { RETAINDB_BASE_URL: baseUrl, RETAINDB_CONFIG: join(packageRoot, "test", "absent-config.json") });
+  return new Promise((resolve, reject) => {
+    const child = execFile(process.execPath, [cliPath, "mcp"], { cwd, env, timeout: 20_000 }, (error) => {
+      if (error) reject(error); else resolve();
+    });
+    let buffer = "";
+    let answered = false;
+    child.stdout.on("data", (chunk) => {
+      buffer += chunk.toString();
+      for (const line of buffer.split("\n")) {
+        if (!line.trim().startsWith("{")) continue;
+        const message = JSON.parse(line);
+        if (message.id === 1 && !answered) {
+          answered = true;
+          child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized", params: {} })}\n`);
+          child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "context", arguments: { query: "release window" } } })}\n`);
+        }
+        if (message.id === 2) child.stdin.end();
+      }
+    });
+    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "hook-project", version: "1" } } })}\n`);
+  });
+}
+
+test("the bundled MCP server posts the session repository as the project", { timeout: 90_000 }, async (t) => {
+  if (!existsSync(cliPath)) {
+    execFileSync("npm", ["run", "build"], { cwd: packageRoot, stdio: "inherit" });
+  }
+  const api = await startRecorder(t);
+  const workspace = mkdtempSync(join(tmpdir(), "retaindb-mcp-project-"));
+  t.after(() => rmSync(workspace, { recursive: true, force: true }));
+  const path = join(workspace, "epsilon-repo");
+  mkdirSync(path, { recursive: true });
+  execFileSync("git", ["init", "--quiet"], { cwd: path });
+
+  await callContextTool(path, api.url);
+
+  const projects = api.requests
+    .filter((request) => request.path === "/v1/context/query")
+    .map((request) => request.body?.project);
+  assert.deepEqual(projects, ["epsilon-repo"], "the bundled MCP server must post the session repository");
+});

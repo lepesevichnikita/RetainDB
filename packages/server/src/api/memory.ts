@@ -360,6 +360,9 @@ async function keywordSearchMemories(params: {
       ...(memoryTypes && memoryTypes.length > 0 ? { memoryType: { in: memoryTypes } } : {}),
       AND: [
         ...(namespace ? [{ metadata: metadataFilters }] : []),
+        // DELETE sets expiresAt to now, so an expired row is a deleted row: the lexical
+        // half applies the same visibility rule as the vector half.
+        { OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] },
         {
           OR: queryVariants.flatMap((variant) => ([
             { content: { contains: variant, mode: "insensitive" as const } },

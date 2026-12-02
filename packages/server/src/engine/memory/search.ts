@@ -492,7 +492,7 @@ async function vectorSearchMemories(params: {
   } = params;
 
   // Build WHERE clause using parameterized Prisma.sql to prevent SQL injection
-  let whereClause = Prisma.sql`"projectId" = ${projectId} AND ("validUntil" IS NULL OR "validUntil" > NOW())`;
+  let whereClause = Prisma.sql`"projectId" = ${projectId} AND ("validUntil" IS NULL OR "validUntil" > NOW()) AND ("expiresAt" IS NULL OR "expiresAt" > NOW())`;
 
   if (orgId) whereClause = Prisma.sql`${whereClause} AND "orgId" = ${orgId}`;
   if (scopes && scopes.length > 0) {

@@ -59,13 +59,24 @@ function embeddingCheck(): EmbeddingCheck {
   return { status, mode, model };
 }
 
+/** How long a computed coverage is reused. The count changes over minutes, probes arrive over seconds. */
+const COVERAGE_TTL_MS = 60_000;
+/** The aggregate scans every chunk, so it carries its own bound and cannot outlive the probe deadline. */
+const COVERAGE_STATEMENT_TIMEOUT_MS = DB_TIMEOUT_MS - 200;
+let coverageCache: { model: string; coverage: EmbeddingCoverage; computedAt: number } | null = null;
+
 /**
  * How much of the corpus is embedded in the reporting model. The count runs beside the
  * database probe under the same deadline: an operator needs the number, but a slow aggregate
  * must never hold readiness open, so a miss omits the field rather than failing the check.
+ * A computed count is reused for a minute: readiness is probed every few seconds, and a
+ * GROUP BY over the whole corpus must not become a standing scan of the largest table.
  */
 async function embeddingCoverage(model: string | null): Promise<EmbeddingCoverage | null> {
   if (!model) return null;
+  if (coverageCache && coverageCache.model === model && Date.now() - coverageCache.computedAt < COVERAGE_TTL_MS) {
+    return coverageCache.coverage;
+  }
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<null>(resolve => {
     timer = setTimeout(() => resolve(null), DB_TIMEOUT_MS);
@@ -73,13 +84,17 @@ async function embeddingCoverage(model: string | null): Promise<EmbeddingCoverag
   });
   const counted = (async () => {
     const { db } = await import("./db/index.js");
-    const rows = await db.$queryRaw<ModelCount[]>`
-      SELECT NULLIF(metadata->>'embedding_model', '') AS model, count(*)::int AS count
-      FROM chunks WHERE embedding IS NOT NULL GROUP BY 1`;
+    const rows = await db.$transaction(async (tx) => {
+      await tx.$executeRawUnsafe(`SET LOCAL statement_timeout = ${COVERAGE_STATEMENT_TIMEOUT_MS}`);
+      return tx.$queryRaw<ModelCount[]>`
+        SELECT NULLIF(metadata->>'embedding_model', '') AS model, count(*)::int AS count
+        FROM chunks WHERE embedding IS NOT NULL GROUP BY 1`;
+    });
     return summariseCoverage(rows, model);
   })().catch(() => null);
   const coverage = await Promise.race([counted, deadline]);
   if (timer) clearTimeout(timer);
+  if (coverage) coverageCache = { model, coverage, computedAt: Date.now() };
   return coverage;
 }
 

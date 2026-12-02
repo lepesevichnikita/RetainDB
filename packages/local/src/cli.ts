@@ -2640,6 +2640,16 @@ async function runHook() {
           data.tool_response = data.tool_output;
           data.output_compressed = true;
           data.raw_output_hash = createHash("sha256").update(raw).digest("hex");
+          // Claude Code reads hook stdout as JSON. A compression the client never
+          // receives saves nothing, so hand the compressed text back as context.
+          if (agentId === "claude-code" && body.compressed) {
+            process.stdout.write(JSON.stringify({
+              hookSpecificOutput: {
+                hookEventName: "PostToolUse",
+                additionalContext: `RetainDB stored this tool result; compressed:\n${body.compressed}`,
+              },
+            }));
+          }
         }
       }
     } catch {}

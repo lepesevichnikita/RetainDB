@@ -344,3 +344,32 @@ for (const credentials of ["missing", "incorrect"]) {
     assert.equal(result.stdout, "");
   });
 }
+
+/**
+ * The PostToolUse hook asks the API to compress a long tool result, and the
+ * client is the only place that compression can save tokens. A hook that
+ * compresses locally and prints nothing changes nothing for the model, which is
+ * what happened: the setting was installed and the client never saw a word.
+ */
+test("a compressed tool result reaches the client that asked for it", { timeout: 20000 }, async (t) => {
+  const requests = [];
+  const baseUrl = await startRecorder(t, requests, "hook-key");
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("RETAINDB_")));
+  Object.assign(env, {
+    RETAINDB_BASE_URL: baseUrl, RETAINDB_CONFIG: join(tmpdir(), "retaindb-absent-config.json"),
+    RETAINDB_PROJECT: "native-hook-regression", RETAINDB_SESSION_ID: "hook-session",
+    RETAINDB_COMPRESS_TOOL_OUTPUT: "true", RETAINDB_TOKEN_BUDGET: "1200", RETAINDB_API_KEY: "hook-key",
+    TSX_DISABLE_CACHE: "1", NODE_NO_WARNINGS: "1",
+  });
+  const output = await new Promise((resolve, reject) => {
+    const child = execFile(process.execPath, ["--import", "tsx/esm", cliPath, "hook", "--kind=tool_result", "--agent=claude-code"],
+      { cwd: packageRoot, env, timeout: 10000 },
+      (error, stdout) => error ? reject(error) : resolve(stdout));
+    child.stdin.end(JSON.stringify({ tool_name: "Bash", tool_output: "line of output\n".repeat(400), cwd: packageRoot }));
+  });
+
+  const replied = JSON.parse(output);
+  assert.equal(replied.hookSpecificOutput.hookEventName, "PostToolUse");
+  assert.match(replied.hookSpecificOutput.additionalContext, new RegExp(compressedOutput),
+    "the client is handed the compressed text it can actually use");
+});

@@ -2574,6 +2574,18 @@ function installUserConfigs(target = "all") {
   console.log(JSON.stringify({ installed, auto_index: indexer, note: "Backups were written next to changed config files." }, null, 2));
 }
 
+/**
+ * The hook budget: a hook runs inside the agent's turn, so a server that accepts and
+ * then stops talking must cost one deadline, not the transport default of 300 s.
+ */
+const HOOK_PACK_TIMEOUT_MS = 2500;
+const HOOK_EVENT_TIMEOUT_MS = 3000;
+
+/** One deadline policy for every request a hook makes. */
+function hookFetch(url: string, init: Record<string, unknown>, timeoutMs: number): Promise<Response> {
+  return fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) } as RequestInit);
+}
+
 async function runHook() {
   const { API_KEY, HOOK_EMBEDDING_MODE, HOOK_MACHINE, resolveHookBaseUrl, resolveHookProject } = await import("../plugin/scripts/_config.mjs");
   const baseUrl = resolveHookBaseUrl(`http://localhost:${DEFAULT_PORT}`);
@@ -2606,7 +2618,7 @@ async function runHook() {
   const autoContext = process.env.RETAINDB_AUTO_CONTEXT !== "false" && ["prompt", "pre_tool_use", "pre_compact"].includes(kind);
   if (autoContext) {
     try {
-      const res = await fetch(`${baseUrl}/v1/context/pack`, {
+      const res = await hookFetch(`${baseUrl}/v1/context/pack`, {
         method: "POST",
         headers,
         body: JSON.stringify({
@@ -2617,7 +2629,7 @@ async function runHook() {
           previous_context_hash: data.previous_context_hash || data.context_hash,
           token_budget: Number(process.env.RETAINDB_TOKEN_BUDGET || 1200),
         }),
-      });
+      }, HOOK_PACK_TIMEOUT_MS);
       if (res.ok) {
         const body = await res.json();
         const text = body.delta_context ?? body.context;
@@ -2629,11 +2641,11 @@ async function runHook() {
     try {
       const raw = String(data.tool_output || data.tool_response);
       if (raw.length > 1200) {
-        const res = await fetch(`${baseUrl}/v1/context/compress-output`, {
+        const res = await hookFetch(`${baseUrl}/v1/context/compress-output`, {
           method: "POST",
           headers,
           body: JSON.stringify({ output: raw, token_budget: Number(process.env.RETAINDB_TOKEN_BUDGET || 1200) }),
-        });
+        }, HOOK_PACK_TIMEOUT_MS);
         if (res.ok) {
           const body = await res.json();
           data.tool_output = body.compressed || raw.slice(0, 4000);
@@ -2655,7 +2667,7 @@ async function runHook() {
     } catch {}
   }
   const summary = summaryArg || stdin.slice(0, 4000).trim() || `${agentId} ${kind}`;
-  await fetch(`${baseUrl}/v1/agent-events`, {
+  await hookFetch(`${baseUrl}/v1/agent-events`, {
     method: "POST",
     headers,
     body: JSON.stringify({
@@ -2665,7 +2677,7 @@ async function runHook() {
       machine: HOOK_MACHINE,
       event: { kind, summary, details: JSON.stringify(data).slice(0, 12000), timestamp: now() },
     }),
-  }).catch(() => {});
+  }, HOOK_EVENT_TIMEOUT_MS).catch(() => {});
 }
 
 /**

@@ -6,6 +6,10 @@ RetainDB Local is the zero-external-database runtime for the local product. It s
 
 ## Quick Start
 
+Keep the `-p` form: npm derives its command from the package name, and a bare
+`local` is a shell builtin, so `npx -y @retaindb/local` fails with
+`local: only used in a function` instead of starting the CLI.
+
 ```bash
 npx -y -p @retaindb/local retaindb
 ```

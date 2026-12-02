@@ -681,18 +681,26 @@ async function mergeNearDuplicate(
   });
 }
 
+/**
+ * The client a memory write runs on: the plain client or the transaction that the
+ * extended client hands to `$transaction`. Prisma's types name these separately while
+ * the operations used here are identical, so the seam takes the transaction's shape.
+ */
+type MemoryWriteClient = Omit<typeof db, "$extends" | "$connect" | "$disconnect" | "$on" | "$transaction">;
+
 async function createMemoryWithProvenance(
   input: CanonicalMemoryWriteInput,
   confidenceCalibrated: number,
   scopeTarget: MemoryScopeTarget,
   validatorIssues: string[],
-  version: number
+  version: number,
+  client: MemoryWriteClient = db
 ) {
   const baseMetadata = buildNormalizedMetadata(input, input.content);
   const scope = scopeTarget === "DROPPED" ? "SESSION" : scopeTarget;
 
   const plaintextContent = normalizeWhitespace(input.content);
-  return db.memory.create({
+  return client.memory.create({
     data: {
       projectId: input.projectId,
       orgId: input.orgId || null,
@@ -994,42 +1002,47 @@ export async function writeMemoryCanonical(input: CanonicalMemoryWriteInput): Pr
       ) + 1
     : 1;
 
-  const created = await createMemoryWithProvenance(
-    effectiveInput,
-    confidenceCalibrated,
-    scopeTarget === "DROPPED" && input.bypassValidation ? "USER" : scopeTarget,
-    validatorIssues,
-    nextVersion
-  );
+  const { created, invalidatedCount } = await db.$transaction(async (tx) => {
+    const created = await createMemoryWithProvenance(
+      effectiveInput,
+      confidenceCalibrated,
+      scopeTarget === "DROPPED" && input.bypassValidation ? "USER" : scopeTarget,
+      validatorIssues,
+      nextVersion,
+      tx
+    );
 
-  let invalidatedCount = 0;
-  for (const relation of relations) {
-    await db.memoryRelation.create({
-      data: {
-        fromMemoryId: created.id,
-        toMemoryId: relation.toMemoryId,
-        relationType: relation.relationType,
-        confidence: relation.confidence,
-        reasoning: relation.reasoning,
-        metadata: {
-          write_source: effectiveInput.writeSource,
-          policy_version: MEMORY_WRITE_POLICY_VERSION,
-        },
-      },
-    });
-
-    if (shouldInvalidateMemory(relation.relationType) && canInvalidateExistingMemory(effectiveInput)) {
-      await db.memory.update({
-        where: { id: relation.toMemoryId },
+    let invalidatedCount = 0;
+    for (const relation of relations) {
+      await tx.memoryRelation.create({
         data: {
-          validUntil: new Date(),
-          supersededBy: created.id,
-          isActive: false,
+          fromMemoryId: created.id,
+          toMemoryId: relation.toMemoryId,
+          relationType: relation.relationType,
+          confidence: relation.confidence,
+          reasoning: relation.reasoning,
+          metadata: {
+            write_source: effectiveInput.writeSource,
+            policy_version: MEMORY_WRITE_POLICY_VERSION,
+          },
         },
       });
-      invalidatedCount += 1;
+
+      if (shouldInvalidateMemory(relation.relationType) && canInvalidateExistingMemory(effectiveInput)) {
+        await tx.memory.update({
+          where: { id: relation.toMemoryId },
+          data: {
+            validUntil: new Date(),
+            supersededBy: created.id,
+            isActive: false,
+          },
+        });
+        invalidatedCount += 1;
+      }
     }
-  }
+
+    return { created, invalidatedCount };
+  });
 
   await postPersistActions(created, effectiveInput);
 
